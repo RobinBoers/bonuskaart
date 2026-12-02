@@ -1,0 +1,5 @@
+*.pkpass
+*.cer
+*.pem
+*.key
+*.csr

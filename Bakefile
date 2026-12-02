@@ -1,0 +1,198 @@
+#!/bin/bash
+
+NUMBER=2623043843519
+ID=pass.fr.ilysm.bonuskaart
+TEAM=CT3FCWL4GH
+
+required magick
+required openssl
+required zip
+
+SRC=src
+CERT=cert
+
+SCREENSHOT=$SRC/screenshot.png
+PKPASS=bonuskaart.pkpass
+
+PANEL_CROP=1050x1217+32+961
+WORDMARK_CROP=1003x153+0+52
+
+build() {
+  TMP=$(mktemp -d)
+  trap 'rm -rf "$TMP"' EXIT
+  mkdir $TMP/pass
+
+  echo "==> Rendering images"
+  magick $SCREENSHOT -crop $PANEL_CROP +repage $TMP/panel.png
+  p:wordmark $TMP/panel.png $TMP/wordmark.png
+  p:lockup $TMP/wordmark.png $TMP/lockup.png
+  p:icon $TMP/icon.png
+  p:artwork $TMP/panel.png $TMP/artwork.png
+  p:strip $TMP/panel.png $TMP/strip.png
+
+  ART_PT_H=$(p:calc "358 * $(magick identify -format %h $TMP/artwork.png) / $(magick identify -format %w $TMP/artwork.png)")
+  p:scaled $TMP/artwork.png $TMP/pass/artwork 358 $ART_PT_H 2 3
+  p:scaled $TMP/lockup.png $TMP/pass/primaryLogo 126 30 1 2 3
+  p:scaled $TMP/lockup.png $TMP/pass/logo 160 50 1 2 3
+  p:scaled $TMP/icon.png $TMP/pass/icon 38 38 1 2 3
+  p:scaled $TMP/strip.png $TMP/pass/strip 375 144 2 3
+
+  echo "==> Signing pass"
+  p:pass > $TMP/pass/pass.json
+  p:manifest $TMP/pass > $TMP/manifest.json
+  mv $TMP/manifest.json $TMP/pass/
+  openssl smime -sign -binary -outform DER \
+    -signer $CERT/pass.pem -inkey $CERT/pass.key -certfile $CERT/wwdr.pem \
+    -in $TMP/pass/manifest.json -out $TMP/pass/signature
+
+  rm -f $PKPASS
+  (cd $TMP/pass && zip -q -X "$OLDPWD/$PKPASS" *)
+  echo "Built $PKPASS"
+}
+
+clean() {
+  rm -f $PKPASS
+}
+
+p:calc() {
+  # Evaluates an expression and rounds the result to the nearest int.
+  awk "BEGIN { printf \"%d\", $1 + 0.5 }"
+}
+
+p:average() {
+  # The average colour of a region, as rgb().
+  magick $1 -crop $2 +repage -scale '1x1!' \
+    -format 'rgb(%[fx:round(255*r)],%[fx:round(255*g)],%[fx:round(255*b)])' info:
+}
+
+ALPHA_FLOOR=0.2 # The background leaks into wordmark alpha below this.
+
+p:wordmark() {
+  magick $1 -crop $WORDMARK_CROP +repage +profile '*' -channel R -separate +channel \
+    -fx "max(0, min(1, ((u - 56/255) / (199/255) - $ALPHA_FLOOR) / (1 - $ALPHA_FLOOR)))" \
+    $TMP/wordmark-alpha.png
+  BOX=$(magick $TMP/wordmark-alpha.png -threshold 15.7% -format %@ info:)
+  magick \( $TMP/wordmark-alpha.png -crop $BOX +repage -fill white -colorize 100 \) \
+    \( $TMP/wordmark-alpha.png -crop $BOX +repage \) \
+    -alpha off -compose CopyOpacity -composite PNG32:$2
+}
+
+BADGE=$SRC/ah-logo.png
+LOGO_GAP=0.45
+
+p:lockup() {
+  GAP=$(p:calc "300 * $LOGO_GAP")
+  magick -background none \
+    \( $BADGE -resize x300 \) \
+    \( -size ${GAP}x300 xc:none \) \
+    \( $1 -resize x150 -bordercolor none -border 0x75 \) \
+    +append PNG32:$2
+}
+
+p:icon() {
+  magick -size 1024x1024 'xc:rgb(56,122,177)' \
+    \( $BADGE -resize x717 \) -gravity center -composite PNG32:$1
+}
+
+CLEAN_TOP=199
+CLEAN_BOTTOM=242
+PHOTO_BOTTOM=1035
+PHOTO_ZOOM=1.12
+FADE_ROWS=80
+CARD_W=1027
+CARD_H=1444
+CARD_VISIBLE=0.76 # Footer strip covers the bottom 24%
+
+# Wallet darkens the top of poster artwork, so we lighten it
+# to negate that, so it looks normal.
+SCRIM_X=(0 0.03 0.177 0.21 0.24 0.275 0.31)
+SCRIM_Y=(0.705 0.74 0.88 0.914 0.936 0.976 1)
+
+p:unscrim() {
+  # An -fx expression that divides out the scrim, piecewise linear over the row.
+
+  EXPR=1
+
+  for ((i = ${#SCRIM_X[@]} - 1; i > 0; i--)); do
+    X0=${SCRIM_X[i-1]} X1=${SCRIM_X[i]} Y0=${SCRIM_Y[i-1]} Y1=${SCRIM_Y[i]}
+    EXPR="j/h<$X1 ? $Y0+($Y1-$Y0)*(j/h-$X0)/($X1-$X0) : ($EXPR)"
+  done
+
+  echo "u/($EXPR)"
+}
+
+p:artwork() {
+  W=$(p:calc "1050 / $PHOTO_ZOOM")
+  H=$(p:calc "$W * $CARD_H / $CARD_W")
+  X=$(( (1050 - W) / 2 ))
+  PHOTO_H=$(( PHOTO_BOTTOM - CLEAN_TOP ))
+  TOP=$(( $(p:calc "$H * $CARD_VISIBLE") - PHOTO_H ))
+  BLUE=$(p:average $1 ${W}x$(( CLEAN_BOTTOM - CLEAN_TOP ))+$X+$CLEAN_TOP)
+  BOTTOM=$(p:average $1 ${W}x20+$X+$(( PHOTO_BOTTOM - 20 )))
+
+  magick \
+    \( -size ${W}x$(( TOP + PHOTO_H )) "xc:$BLUE" -size ${W}x$(( H - TOP - PHOTO_H )) "xc:$BOTTOM" -append \) \
+    \( $1 -crop ${W}x$PHOTO_H+$X+$CLEAN_TOP +repage \
+      \( -size ${W}x$FADE_ROWS gradient:black-white -size ${W}x$(( PHOTO_H - FADE_ROWS )) xc:white -append \) \
+      -alpha off -compose CopyOpacity -composite \) \
+    -geometry +0+$TOP -compose Over -composite \
+    -channel RGB -fx "$(p:unscrim)" +channel $2
+}
+
+p:strip() {
+  H=$(p:calc "1050 * 432 / 1125")
+  magick $1 -crop 1050x$H+0+$(( (CLEAN_TOP + PHOTO_BOTTOM - H) / 2 )) +repage $2
+}
+
+ICC=$SRC/display-p3.icc
+
+p:scaled() {
+  # Write an image at the given scales, fitted within a box in points.
+
+  for S in "${@:5}"; do
+    SUFFIX=@${S}x
+    [ $S = 1 ] && SUFFIX=
+    magick $1 -filter Lanczos -resize $(( $3 * S ))x$(( $4 * S )) \
+      +profile '*' -profile $ICC PNG32:$2$SUFFIX.png
+  done
+}
+
+p:pass() {
+  cat <<EOF
+{
+  "formatVersion": 1,
+  "passTypeIdentifier": "$ID",
+  "teamIdentifier": "$TEAM",
+  "serialNumber": "bonuskaart-$NUMBER",
+  "organizationName": "Albert Heijn",
+  "description": "Albert Heijn bonuskaart",
+  "backgroundColor": "rgb(225, 111, 45)",
+  "footerBackgroundColor": "rgb(225, 111, 45)",
+  "foregroundColor": "rgb(255, 255, 255)",
+  "labelColor": "rgb(255, 255, 255)",
+  "barcodes": [{
+    "format": "PKBarcodeFormatCode128",
+    "message": "$NUMBER",
+    "messageEncoding": "iso-8859-1",
+    "altText": "$NUMBER"
+  }],
+  "posterGeneric": {
+    "backFields": [{"key": "number", "label": "Kaartnummer", "value": "$NUMBER"}]
+  },
+  "storeCard": {
+    "secondaryFields": [{"key": "number", "label": "Kaartnummer", "value": "$NUMBER"}],
+    "backFields": [{"key": "number", "label": "Kaartnummer", "value": "$NUMBER"}]
+  }
+}
+EOF
+}
+
+p:manifest() {
+  SEP=
+  printf '{'
+  for F in $1/*; do
+    printf '%s"%s": "%s"' "$SEP" "$(basename $F)" "$(openssl dgst -sha1 -r $F | cut -d' ' -f1)"
+    SEP=', '
+  done
+  printf '}\n'
+}
